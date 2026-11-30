@@ -1,9 +1,6 @@
 module github.com/gorilla/websocket
 
-go 1.20
+go 1.26.0
 
-retract (
-    v1.5.2 // tag accidentally overwritten
-)
 
-require golang.org/x/net v0.26.0
+require golang.org/x/net v0.62.0
