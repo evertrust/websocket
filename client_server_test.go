@@ -25,6 +25,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -164,6 +165,40 @@ func sendRecv(t *testing.T, ws *Conn) {
 	}
 }
 
+// serveConnectTunnel answers a CONNECT request like an HTTP proxy: it hijacks
+// the client connection, replies 200, and relays bytes to the requested host.
+// The net/http server closes the connection after a CONNECT response, so a
+// handler that only writes 200 no longer establishes a usable tunnel.
+func serveConnectTunnel(t *testing.T, w http.ResponseWriter, r *http.Request) {
+	upstream, err := net.Dial("tcp", r.Host)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return
+	}
+	client, brw, err := http.NewResponseController(w).Hijack()
+	if err != nil {
+		upstream.Close()
+		t.Errorf("hijack CONNECT request: %v", err)
+		return
+	}
+	if _, err := client.Write([]byte("HTTP/1.1 200 Connection established\r\n\r\n")); err != nil {
+		client.Close()
+		upstream.Close()
+		return
+	}
+	go func() {
+		defer client.Close()
+		defer upstream.Close()
+		// brw.Reader holds any bytes the client sent after the CONNECT request.
+		_, _ = io.Copy(upstream, brw.Reader)
+	}()
+	go func() {
+		defer client.Close()
+		defer upstream.Close()
+		_, _ = io.Copy(client, upstream)
+	}()
+}
+
 func TestProxyDial(t *testing.T) {
 
 	s := newServer(t)
@@ -174,19 +209,19 @@ func TestProxyDial(t *testing.T) {
 	cstDialer := cstDialer // make local copy for modification on next line.
 	cstDialer.Proxy = http.ProxyURL(surl)
 
-	connect := false
+	var connect atomic.Bool
 	origHandler := s.Server.Config.Handler
 
 	// Capture the request Host header.
 	s.Server.Config.Handler = http.HandlerFunc(
 		func(w http.ResponseWriter, r *http.Request) {
 			if r.Method == http.MethodConnect {
-				connect = true
-				w.WriteHeader(http.StatusOK)
+				connect.Store(true)
+				serveConnectTunnel(t, w, r)
 				return
 			}
 
-			if !connect {
+			if !connect.Load() {
 				t.Log("connect not received")
 				http.Error(w, "connect not received", http.StatusMethodNotAllowed)
 				return
@@ -212,7 +247,7 @@ func TestProxyAuthorizationDial(t *testing.T) {
 	cstDialer := cstDialer // make local copy for modification on next line.
 	cstDialer.Proxy = http.ProxyURL(surl)
 
-	connect := false
+	var connect atomic.Bool
 	origHandler := s.Server.Config.Handler
 
 	// Capture the request Host header.
@@ -221,12 +256,12 @@ func TestProxyAuthorizationDial(t *testing.T) {
 			proxyAuth := r.Header.Get("Proxy-Authorization")
 			expectedProxyAuth := "Basic " + base64.StdEncoding.EncodeToString([]byte("username:password"))
 			if r.Method == http.MethodConnect && proxyAuth == expectedProxyAuth {
-				connect = true
-				w.WriteHeader(http.StatusOK)
+				connect.Store(true)
+				serveConnectTunnel(t, w, r)
 				return
 			}
 
-			if !connect {
+			if !connect.Load() {
 				t.Log("connect with proxy authorization not received")
 				http.Error(w, "connect with proxy authorization not received", http.StatusMethodNotAllowed)
 				return
